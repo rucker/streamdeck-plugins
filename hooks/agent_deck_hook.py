@@ -107,16 +107,35 @@ def summarize_request(tool: str, tool_input: dict) -> str:
     return tool
 
 
-def copilot_request(message: str) -> str:
-    """Copilot's permission_prompt message, e.g. "Run command: <command>"."""
+def copilot_request(message: str) -> tuple[str, str | None]:
+    """
+    Copilot's permission_prompt message, e.g. "Run command: <command>": the
+    request text, and what the prompted tool's input will contain (None if unknown).
+    """
     kind, _, detail = message.partition(": ")
     if kind == "Run command":
-        return summarize_request("bash", {"command": detail})
+        return summarize_request("bash", {"command": detail}), detail
     if kind == "Edit file":
-        return summarize_request("Edit", {"file_path": detail.strip()})
+        # Its PostToolUse input is a patch, which may name the file relative to cwd.
+        path = detail.strip()
+        return summarize_request("Edit", {"file_path": path}), os.path.basename(path)
     if kind == "Fetch URL":
-        return summarize_request("WebFetch", {"url": detail.strip()})
-    return message
+        return summarize_request("WebFetch", {"url": detail.strip()}), detail.strip()
+    return message, None
+
+
+def finishes_request(record: dict, payload: dict) -> bool:
+    """
+    Copilot runs tools in parallel, so another tool can finish while a prompt
+    is up. Only the prompted tool's PostToolUse ends the request.
+    """
+    detail = record.get("request_detail")
+    if not detail:
+        return True
+    tool_input = payload.get("tool_input")
+    if isinstance(tool_input, dict):
+        tool_input = "\n".join(str(value) for value in tool_input.values())
+    return detail in str(tool_input)
 
 
 def project_name(cwd: str) -> str:
@@ -188,6 +207,14 @@ def main() -> None:
         return
     if new_state is None and record:
         return
+    # Without writing: a new `updated` would also reset the front ends' dialog check.
+    if (
+        new_state == WORKING
+        and record.get("state") == PERMISSION
+        and payload.get("hook_event_name") in ("PostToolUse", "PostToolUseFailure")
+        and not finishes_request(record, payload)
+    ):
+        return
 
     pane = os.environ.get("TMUX_PANE")
     if pane and record.get("tmux_pane") != pane:
@@ -215,6 +242,7 @@ def main() -> None:
     if state != PERMISSION:
         record.pop("request", None)
         record.pop("request_kind", None)
+        record.pop("request_detail", None)
     elif payload.get("hook_event_name") == "PermissionRequest":
         record["request"] = summarize_request(
             str(payload.get("tool_name", "")), payload.get("tool_input")
@@ -223,8 +251,10 @@ def main() -> None:
         # whose dialog the deck can recognize before answering it.
         record["request_kind"] = "tool" if agent in APPROVABLE else "other"
     elif agent == COPILOT and payload.get("notification_type") == "permission_prompt":
-        record["request"] = copilot_request(str(payload.get("message", "")))[:120]
+        request, detail = copilot_request(str(payload.get("message", "")))
+        record["request"] = request[:120]
         record["request_kind"] = "tool"
+        record["request_detail"] = detail
     elif "request" not in record:
         # Notification-only fallback (e.g. a question rather than a tool call).
         message = str(payload.get("message", ""))
