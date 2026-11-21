@@ -251,6 +251,13 @@ def main() -> None:
             "updated": now,
         }
     )
+    # Claude Code fires no hook when you interrupt it (Esc) or answer a dialog
+    # with feedback, only writes it to the transcript; the front ends look
+    # there (transcript_state / transcriptState).
+    if payload.get("transcript_path"):
+        record["transcript_path"] = payload["transcript_path"]
+    if payload.get("hook_event_name") == "UserPromptSubmit":
+        record["prompted"] = now
     if record.get("state") != state:
         record["state"] = state
         record["since"] = now

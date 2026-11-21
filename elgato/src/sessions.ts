@@ -9,7 +9,7 @@
  */
 
 import { execFile } from "node:child_process";
-import { readdirSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,6 +30,11 @@ const ATTENTION = [PERMISSION, DONE];
 const TERMINAL_BUNDLE_ID = "com.googlecode.iterm2";
 
 const READ_CACHE_MS = 500;
+// How much of a transcript's end to search for an interrupt.
+const TRANSCRIPT_TAIL_BYTES = 64 * 1024;
+const INTERRUPTED = "[Request interrupted by user";
+// A dialog answered with what to do instead; Claude Code carries on with it.
+const REJECTED_WITH_FEEDBACK = "The user doesn't want to proceed with this tool use. The tool use was rejected";
 // Checks in a row without the approval dialog on screen before a pending permission counts as answered.
 const ANSWERED_AFTER_MISSES = 2;
 // Checks in a row with Claude's screen idle and unchanged before its turn counts as interrupted.
@@ -124,6 +129,8 @@ export type Session = {
 	since?: number;
 	request?: string;
 	request_kind?: string;
+	transcript_path?: string; // Claude Code's transcript, where an interrupt shows up
+	prompted?: number; // epoch seconds of the last prompt
 	context_used_percentage?: number; // from STATS_DIR, when the agent's status line has reported it
 	ai_credits?: number; // from STATS_DIR: Copilot's AI Credits used this session
 };
@@ -148,6 +155,61 @@ export function projectName(cwd: string | undefined): string {
 
 /** tmux position of a pane: session (numeric names first, naturally), window, pane. */
 type PaneOrder = [number, number, string, number, number];
+
+/**
+ * What Claude Code's transcript says happened since its last hook, as
+ * [state, since], or null. No hook fires when you interrupt it (Esc), or
+ * when you answer a permission dialog by telling it what to do instead
+ * (e.g. typing feedback on a plan), but both go into the transcript at once,
+ * as a user entry: an interrupt leaves it waiting on you, feedback sets it
+ * working again. Only the transcript's last user entry counts, and only if
+ * it's newer than the prompt (interrupt) or the request (feedback).
+ */
+function transcriptState(session: Session): [string, number] | null {
+	const path = session.transcript_path;
+	const state = session.state;
+	if ((session.agent ?? CLAUDE) !== CLAUDE || !path) return null;
+	if (state !== WORKING && state !== PERMISSION) return null;
+	let lines: string[];
+	let size: number;
+	try {
+		const fd = openSync(path, "r");
+		try {
+			size = fstatSync(fd).size;
+			const buffer = Buffer.alloc(Math.min(size, TRANSCRIPT_TAIL_BYTES));
+			readSync(fd, buffer, 0, buffer.length, size - buffer.length);
+			lines = buffer.toString("utf8").split("\n");
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		return null;
+	}
+	if (size > TRANSCRIPT_TAIL_BYTES) lines = lines.slice(1); // starts mid-entry
+	for (const line of lines.reverse()) {
+		let entry;
+		try {
+			entry = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (entry?.type !== "user" || entry.isSidechain) continue;
+		const content = entry.message?.content;
+		const blocks: Record<string, unknown>[] = Array.isArray(content)
+			? content.filter((b) => b && typeof b === "object")
+			: [];
+		const at = Date.parse(String(entry.timestamp)) / 1000;
+		if (Number.isNaN(at)) return null;
+		if (blocks.some((b) => String(b.text ?? "").startsWith(INTERRUPTED))) {
+			return at > (session.prompted ?? 0) ? [DONE, at] : null;
+		}
+		const feedback = blocks.some(
+			(b) => b.type === "tool_result" && JSON.stringify(b.content ?? "").includes(REJECTED_WITH_FEEDBACK),
+		);
+		return state === PERMISSION && at > (session.since ?? 0) && feedback ? [WORKING, at] : null;
+	}
+	return null;
+}
 
 /** A session as of one hook update: what its screen showed since then is void after the next. */
 function requestKey(session: Session): string {
@@ -252,9 +314,15 @@ export class SessionStore {
 	 * the dialog may say more about the request than the hook could.
 	 *
 	 * Nor does Claude fire one when you interrupt it or deny a permission with
-	 * Esc, so that's read from the screen too.
+	 * Esc, so that's read from the screen too. Its transcript says so at once, and
+	 * also when you answer a dialog with feedback.
 	 */
 	private withScreen(session: Session): Session {
+		const found = transcriptState(session);
+		if (found) {
+			const { request: _request, request_kind: _kind, ...rest } = session;
+			return { ...rest, state: found[0], since: found[1] };
+		}
 		if (this.idleChecks.get(requestKey(session))?.interrupted) {
 			const { request: _request, request_kind: _kind, ...rest } = session;
 			return { ...rest, state: DONE };

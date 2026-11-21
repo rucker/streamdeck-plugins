@@ -13,6 +13,7 @@ import re
 import subprocess
 import threading
 import time
+from datetime import datetime
 from urllib.parse import urlparse
 
 from gi.repository import Gio, GLib
@@ -34,6 +35,11 @@ TERMINAL_WM_CLASS = "org.gnome.Terminal"
 GAME_PROCESS = "gamescope(-wl)?"
 
 READ_CACHE_SECONDS = 0.5
+# How much of a transcript's end to search for an interrupt.
+TRANSCRIPT_TAIL_BYTES = 64 * 1024
+INTERRUPTED = "[Request interrupted by user"
+# A dialog answered with what to do instead; Claude Code carries on with it.
+REJECTED_WITH_FEEDBACK = "The user doesn't want to proceed with this tool use. The tool use was rejected"
 # Checks in a row without the approval dialog on screen before a pending permission counts as answered.
 ANSWERED_AFTER_MISSES = 2
 # Checks in a row with Claude's screen idle and unchanged before its turn counts as interrupted.
@@ -108,6 +114,52 @@ def shows_idle_prompt(screen: str) -> bool:
     """
     box = re.search(r"^─{10,}\n❯.*\n─{10,}$(.*)", screen, re.MULTILINE | re.DOTALL)
     return bool(box) and "esc to interrupt" not in box.group(1)
+
+
+def transcript_state(session: dict) -> tuple[str, float] | None:
+    """
+    What Claude Code's transcript says happened since its last hook, as
+    (state, since), or None. No hook fires when you interrupt it (Esc), or
+    when you answer a permission dialog by telling it what to do instead
+    (e.g. typing feedback on a plan), but both go into the transcript at once,
+    as a user entry: an interrupt leaves it waiting on you, feedback sets it
+    working again. Only the transcript's last user entry counts, and only if
+    it's newer than the prompt (interrupt) or the request (feedback).
+    """
+    path = session.get("transcript_path")
+    state = session.get("state")
+    if session.get("agent", CLAUDE) != CLAUDE or state not in (WORKING, PERMISSION) or not path:
+        return None
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - TRANSCRIPT_TAIL_BYTES))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    if size > TRANSCRIPT_TAIL_BYTES:
+        lines = lines[1:]  # starts mid-entry
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("type") != "user" or entry.get("isSidechain"):
+            continue
+        content = (entry.get("message") or {}).get("content")
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        try:
+            at = datetime.fromisoformat(str(entry.get("timestamp")).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+        if any(str(b.get("text", "")).startswith(INTERRUPTED) for b in blocks):
+            return (DONE, at) if at > session.get("prompted", 0) else None
+        if state == PERMISSION and at > session.get("since", 0) and any(
+            b.get("type") == "tool_result" and REJECTED_WITH_FEEDBACK in str(b.get("content")) for b in blocks
+        ):
+            return WORKING, at
+        return None
+    return None
 
 
 def request_key(session: dict) -> tuple:
@@ -217,8 +269,12 @@ class SessionStore:
         the dialog may say more about the request than the hook could.
 
         Nor does Claude fire one when you interrupt it or deny a permission with
-        Esc, so that's read from the screen too.
+        Esc, so that's read from the screen too. Its transcript says so at once, and
+        also when you answer a dialog with feedback.
         """
+        if found := transcript_state(session):
+            rest = {k: v for k, v in session.items() if k not in ("request", "request_kind")}
+            return {**rest, "state": found[0], "since": found[1]}
         idle = self._idle_checks.get(request_key(session))
         if idle and idle[2]:
             interrupted = {k: v for k, v in session.items() if k not in ("request", "request_kind")}
