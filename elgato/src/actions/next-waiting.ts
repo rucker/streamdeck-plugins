@@ -32,8 +32,8 @@ export class NextWaiting extends AgentAction {
 		};
 	}
 
-	protected async onPress(_action: Action<JsonObject>): Promise<void> {
+	protected async onPress(action: Action<JsonObject>): Promise<void> {
 		const target = this.store.nextNeedingAttention();
-		if (target) await this.store.jumpTo(target);
+		if (target) await this.jump(action, target.tmux_pane);
 	}
 }

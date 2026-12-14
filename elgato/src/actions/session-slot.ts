@@ -67,7 +67,7 @@ export class SessionSlot extends AgentAction<SlotSettings> {
 
 	protected async onPress(action: Action<SlotSettings>): Promise<void> {
 		const session = this.session(action);
-		if (session) await this.store.jumpTo(session);
+		if (session) await this.jump(action, session.tmux_pane);
 	}
 
 	protected override async onHold(action: Action<SlotSettings>): Promise<void> {

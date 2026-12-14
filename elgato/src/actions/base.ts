@@ -219,6 +219,13 @@ export abstract class AgentAction<T extends JsonObject = JsonObject> extends Sin
 		};
 	}
 
+	protected async jump(action: Action<T>, target: string | null | undefined): Promise<void> {
+		const ok = await this.store.jumpTo(target);
+		if (!ok && (action.isKey() || action.isDial())) {
+			await action.showAlert();
+		}
+	}
+
 	protected async approve(action: Action<T>, session: Session | null): Promise<void> {
 		const ok = SessionStore.canApprove(session) && (await this.store.approve(session));
 		if (!ok && (action.isKey() || action.isDial())) {

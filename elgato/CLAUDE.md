@@ -7,6 +7,7 @@ The cross-platform contract and the behaviors both front ends share are in the r
 - **Terminal:** iTerm2 running plain tmux (same `tmux.conf` as Linux), not `tmux -CC` integration.
   - Raise it with `open -b com.googlecode.iterm2`.
   - Check focus with `lsappinfo front` + `lsappinfo info -only bundleid`.
+  - Both fail if the Stream Deck app outlives its login session: `open` logs `LSCopyApplicationURLsForBundleIdentifier() failed` and `lsappinfo front` is empty, while tmux still works. Seen 2026-12-14, after WindowServer died on 2026-12-11 and logged Rick out. Compare `asid` in `launchctl print pid/<pid>` for the app and Finder; quitting and reopening the app fixes it.
   - Neither command triggers a macOS permission prompt. Avoid `osascript`, which does.
 - **Environment:** the Stream Deck app starts plugins with a minimal PATH and no locale. `sessions.ts` adds `/opt/homebrew/bin` and `/usr/local/bin` so `tmux` resolves, and sets `LANG=en_US.UTF-8`: without a UTF-8 locale tmux prints the tabs in `-F` formats as `_`, which silently broke tmux ordering and unhooked placeholders. To reproduce the plugin's view, run code under `env -i HOME=$HOME PATH=/usr/bin:/bin`.
 - **Rendering:**

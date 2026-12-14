@@ -40,7 +40,7 @@ export class SessionDial extends AgentAction {
 
 	protected async onPress(action: Action<JsonObject>): Promise<void> {
 		const { index, sessions } = this.selected(action);
-		if (index >= 0) await this.store.jumpTo(sessions[index]);
+		if (index >= 0) await this.jump(action, sessions[index].tmux_pane);
 	}
 
 	protected override async onHold(action: Action<JsonObject>): Promise<void> {

@@ -32,6 +32,8 @@ const TERMINAL_BUNDLE_ID = "com.googlecode.iterm2";
 const READ_CACHE_MS = 500;
 // Checks in a row without the approval dialog on screen before a pending permission counts as answered.
 const ANSWERED_AFTER_MISSES = 2;
+// Checks in a row with Claude's screen idle and unchanged before its turn counts as interrupted.
+const INTERRUPTED_AFTER_CHECKS = 3;
 const TMUX_INTERVAL_MS = 1000;
 const PRUNE_INTERVAL_MS = 10_000;
 // Sessions outside tmux can't be checked for liveness; drop them once they've
@@ -63,7 +65,7 @@ function paneAgent(command: string): string | null {
 // its option 1 is always-approve mode, so only a highlighted one-time "Yes",
 // "Yes, proceed" or "Yes, allow once" counts.
 const APPROVE_DIALOGS: Record<string, RegExp> = {
-	claude: /^\s*❯\s*(1)\.\s*Yes\s*$(?=[\s\S]*Esc to cancel)/m,
+	claude: /^\s*❯\s*(1)\.\s*Yes\s*$(?=[\s\S]*[Ee]sc to cancel)/m,
 	copilot: /Do you want to [^\n]*\?[\s│]*❯ (1)\. Yes[ │]*$(?=[\s\S]*↑\/↓ to navigate · enter to select · esc to cancel)/m,
 	grok: /^\s*┃\s+(\d) \(●\) Yes(?:, proceed|, allow once)?\s*$(?=[\s\S]*\d\/\d:select\s+│\s+Tab:next option)/m,
 };
@@ -90,6 +92,16 @@ function grokRequest(screen: string): string | null {
 /** The key that answers the agent's approval dialog on this screen, or null if it isn't showing. */
 function approveKey(agent: string | undefined, screen: string): string | null {
 	return APPROVE_DIALOGS[agent ?? CLAUDE]?.exec(screen)?.[1] ?? null;
+}
+
+/**
+ * Claude's input box is up, with no "esc to interrupt" below it. That alone
+ * doesn't mean idle: typing while Claude works hides the hint too, but then its
+ * timer or output keeps changing the screen.
+ */
+function showsIdlePrompt(screen: string): boolean {
+	const footer = /^─{10,}\n❯[\s\S]*\n─{10,}$([\s\S]*)/m.exec(screen)?.[1];
+	return footer !== undefined && !footer.includes("esc to interrupt");
 }
 
 // The Stream Deck app starts plugins with a minimal PATH, which misses Homebrew,
@@ -137,12 +149,14 @@ export function projectName(cwd: string | undefined): string {
 /** tmux position of a pane: session (numeric names first, naturally), window, pane. */
 type PaneOrder = [number, number, string, number, number];
 
-/** One pending permission: a session as of a hook update, which a new request or answer changes. */
+/** A session as of one hook update: what its screen showed since then is void after the next. */
 function requestKey(session: Session): string {
 	return `${session.session_id}@${session.updated}`;
 }
 
 type DialogCheck = { seen: boolean; misses: number; request?: string };
+
+type IdleCheck = { screen: string; unchanged: number; interrupted: boolean };
 
 function compareOrder(a: PaneOrder, b: PaneOrder): number {
 	for (let i = 0; i < a.length; i++) {
@@ -165,6 +179,8 @@ export class SessionStore {
 	private tmuxSessions = new Set<string>();
 	/** requestKey -> whether its approval dialog has been on screen, checks since it last was, and what it asks. */
 	private dialogChecks = new Map<string, DialogCheck>();
+	/** requestKey -> whether Claude's turn was interrupted, judging by its screen. */
+	private idleChecks = new Map<string, IdleCheck>();
 	demoStarting = false;
 	demoStopping = false;
 
@@ -234,8 +250,15 @@ export class SessionStore {
 	 * which for a long command can be minutes. Once its dialog has left the
 	 * screen, show the session as working until the hook catches up. Until then,
 	 * the dialog may say more about the request than the hook could.
+	 *
+	 * Nor does Claude fire one when you interrupt it or deny a permission with
+	 * Esc, so that's read from the screen too.
 	 */
 	private withScreen(session: Session): Session {
+		if (this.idleChecks.get(requestKey(session))?.interrupted) {
+			const { request: _request, request_kind: _kind, ...rest } = session;
+			return { ...rest, state: DONE };
+		}
 		const check = session.state === PERMISSION ? this.dialogChecks.get(requestKey(session)) : undefined;
 		if (!check) return session;
 		if (check.misses < ANSWERED_AFTER_MISSES) {
@@ -308,6 +331,7 @@ export class SessionStore {
 	private async trackTmux(): Promise<void> {
 		await this.readTmuxPanes();
 		await this.checkDialogs();
+		await this.checkInterrupted();
 		try {
 			this.focusedPane = await this.readFocusedPane();
 		} catch {
@@ -367,6 +391,28 @@ export class SessionStore {
 			checks.set(key, check);
 		}
 		this.dialogChecks = checks;
+	}
+
+	private async checkInterrupted(): Promise<void> {
+		const checks = new Map<string, IdleCheck>();
+		for (const session of this.sessionsCache) {
+			if (session.state !== WORKING && session.state !== PERMISSION) continue;
+			if (!session.tmux_pane || (session.agent ?? CLAUDE) !== CLAUDE) continue;
+			const key = requestKey(session);
+			const last = this.idleChecks.get(key);
+			const result = await run("tmux", ["capture-pane", "-p", "-t", session.tmux_pane]);
+			if (!result.ok) {
+				if (last) checks.set(key, last);
+				continue;
+			}
+			const screen = result.stdout;
+			const idle = showsIdlePrompt(screen);
+			const unchanged = idle && screen === last?.screen ? last.unchanged + 1 : 0;
+			// Once interrupted, typing a new prompt changes the screen but not that.
+			const interrupted = idle && (last?.interrupted || unchanged >= INTERRUPTED_AFTER_CHECKS);
+			checks.set(key, { screen, unchanged, interrupted });
+		}
+		this.idleChecks = checks;
 	}
 
 	private async readFocusedPane(): Promise<string | null> {
@@ -433,12 +479,8 @@ export class SessionStore {
 	// Jumping to a session
 	// ------------------------------------------------------------------ //
 
-	async jumpTo(session: Session): Promise<void> {
-		await this.jumpToTarget(session.tmux_pane);
-	}
-
-	/** Any tmux target: a pane, or a whole session ("name:"). */
-	async jumpToTarget(pane: string | null | undefined): Promise<void> {
+	/** Any tmux target: a pane, or a whole session ("name:"). False if iTerm2 couldn't be raised. */
+	async jumpTo(pane: string | null | undefined): Promise<boolean> {
 		if (pane) {
 			// switch-client handles panes in another tmux session; the other two
 			// make the pane current within its window/session.
@@ -455,6 +497,7 @@ export class SessionStore {
 		if (!raised.ok) {
 			streamDeck.logger.warn(`[AgentSessions] could not raise iTerm2: ${raised.stderr.trim()}`);
 		}
+		return raised.ok;
 	}
 
 	// ------------------------------------------------------------------ //

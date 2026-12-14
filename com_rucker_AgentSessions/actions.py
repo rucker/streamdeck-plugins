@@ -150,6 +150,14 @@ class AgentAction(ActionBase):
     def refresh(self):
         raise NotImplementedError
 
+    def jump(self, target: str | None):
+        def done(ok):
+            if not ok:
+                self.show_error(duration=1)
+            return False
+
+        self.store.jump_to(target, on_done=done)
+
     def approve(self, session: dict | None):
         if session is None or not self.store.can_approve(session):
             self.show_error(duration=1)
@@ -249,7 +257,7 @@ class SessionSlot(AgentAction):
     def event_callback(self, event, data=None):
         session = self.session()
         if event in PRESS_EVENTS and session:
-            self.store.jump_to(session)
+            self.jump(session.get("tmux_pane"))
         elif event in APPROVE_EVENTS:
             self.approve(session)
 
@@ -293,7 +301,7 @@ class NextWaiting(AgentAction):
 
     def event_callback(self, event, data=None):
         if event in PRESS_EVENTS and (target := self.store.next_needing_attention()):
-            self.store.jump_to(target)
+            self.jump(target.get("tmux_pane"))
 
 
 class SessionDial(AgentAction):
@@ -327,7 +335,7 @@ class SessionDial(AgentAction):
             self.selected_id = sessions[(index + step) % len(sessions)].get("session_id")
             self.refresh()
         elif event in PRESS_EVENTS:
-            self.store.jump_to(sessions[index])
+            self.jump(sessions[index].get("tmux_pane"))
         elif event in APPROVE_EVENTS:
             self.approve(sessions[index])
 
@@ -375,7 +383,7 @@ class DemoMode(AgentAction):
         store = self.store
         if event in PRESS_EVENTS:
             if store.demo_running():
-                store.jump_to_target(f"{DEMO_SESSION}:")
+                self.jump(f"{DEMO_SESSION}:")
             elif not store.demo_starting:
                 store.demo_starting = True
                 store.run_demo("start", on_done=lambda ok: self._finished("demo_starting", ok))

@@ -36,6 +36,8 @@ GAME_PROCESS = "gamescope(-wl)?"
 READ_CACHE_SECONDS = 0.5
 # Checks in a row without the approval dialog on screen before a pending permission counts as answered.
 ANSWERED_AFTER_MISSES = 2
+# Checks in a row with Claude's screen idle and unchanged before its turn counts as interrupted.
+INTERRUPTED_AFTER_CHECKS = 3
 TMUX_INTERVAL_SECONDS = 1
 PRUNE_INTERVAL_SECONDS = 10
 # Sessions outside tmux can't be checked for liveness; drop them once they've
@@ -58,7 +60,7 @@ DEMO_TIMEOUT_SECONDS = 60
 # its option 1 is always-approve mode, so only a highlighted one-time "Yes",
 # "Yes, proceed" or "Yes, allow once" counts.
 APPROVE_DIALOGS = {
-    "claude": re.compile(r"^\s*❯\s*(1)\.\s*Yes\s*$(?=.*Esc to cancel)", re.MULTILINE | re.DOTALL),
+    "claude": re.compile(r"^\s*❯\s*(1)\.\s*Yes\s*$(?=.*[Ee]sc to cancel)", re.MULTILINE | re.DOTALL),
     "copilot": re.compile(
         r"Do you want to [^\n]*\?[\s│]*❯ (1)\. Yes[ │]*$(?=.*↑/↓ to navigate · enter to select · esc to cancel)",
         re.MULTILINE | re.DOTALL,
@@ -98,8 +100,18 @@ def approve_key(agent: str | None, screen: str) -> str | None:
     return match.group(1) if match else None
 
 
+def shows_idle_prompt(screen: str) -> bool:
+    """
+    Claude's input box is up, with no "esc to interrupt" below it. That alone
+    doesn't mean idle: typing while Claude works hides the hint too, but then its
+    timer or output keeps changing the screen.
+    """
+    box = re.search(r"^─{10,}\n❯.*\n─{10,}$(.*)", screen, re.MULTILINE | re.DOTALL)
+    return bool(box) and "esc to interrupt" not in box.group(1)
+
+
 def request_key(session: dict) -> tuple:
-    """One pending permission: a session as of a hook update, which a new request or answer changes."""
+    """A session as of one hook update: what its screen showed since then is void after the next."""
     return session.get("session_id"), session.get("updated")
 
 
@@ -152,6 +164,8 @@ class SessionStore:
         self.tmux_sessions: set[str] = set()
         # request_key -> [seen: its approval dialog has been on screen, checks since it last was, what it asks]
         self._dialog_checks: dict[tuple, list] = {}
+        # request_key -> (Claude's screen, checks it's been idle and unchanged, whether its turn was interrupted)
+        self._idle_checks: dict[tuple, tuple[str, int, bool]] = {}
         self.demo_starting = False
         self.demo_stopping = False
         self._stop = threading.Event()
@@ -201,7 +215,15 @@ class SessionStore:
         which for a long command can be minutes. Once its dialog has left the
         screen, show the session as working until the hook catches up. Until then,
         the dialog may say more about the request than the hook could.
+
+        Nor does Claude fire one when you interrupt it or deny a permission with
+        Esc, so that's read from the screen too.
         """
+        idle = self._idle_checks.get(request_key(session))
+        if idle and idle[2]:
+            interrupted = {k: v for k, v in session.items() if k not in ("request", "request_kind")}
+            interrupted["state"] = DONE
+            return interrupted
         check = self._dialog_checks.get(request_key(session)) if session.get("state") == PERMISSION else None
         if not check:
             return session
@@ -273,6 +295,10 @@ class SessionStore:
             except Exception:  # noqa: BLE001 - keep the last results
                 pass
             try:
+                self._check_interrupted()
+            except Exception:  # noqa: BLE001 - keep the last results
+                pass
+            try:
                 self.focused_pane = self._read_focused_pane()
             except Exception:  # noqa: BLE001 - treat as "not looking at anything"
                 self.focused_pane = None
@@ -320,6 +346,28 @@ class SessionStore:
                 check[2] = grok_request(screen.stdout) or check[2]
             checks[key] = check
         self._dialog_checks = checks
+
+    def _check_interrupted(self):
+        with self._lock:
+            busy = [s for s in self._sessions if s.get("state") in (WORKING, PERMISSION) and s.get("tmux_pane")]
+        checks = {}
+        for session in busy:
+            if session.get("agent", CLAUDE) != CLAUDE:
+                continue
+            key = request_key(session)
+            last = self._idle_checks.get(key)
+            result = run_host(["tmux", "capture-pane", "-p", "-t", session["tmux_pane"]])
+            if result.returncode != 0:
+                if last:
+                    checks[key] = last
+                continue
+            screen = result.stdout
+            idle = shows_idle_prompt(screen)
+            unchanged = last[1] + 1 if idle and last and screen == last[0] else 0
+            # Once interrupted, typing a new prompt changes the screen but not that.
+            interrupted = idle and (bool(last and last[2]) or unchanged >= INTERRUPTED_AFTER_CHECKS)
+            checks[key] = (screen, unchanged, interrupted)
+        self._idle_checks = checks
 
     def _read_focused_pane(self) -> str | None:
         # Focus only matters for a session waiting on you, and asking GNOME Shell
@@ -388,14 +436,23 @@ class SessionStore:
     # Jumping to a session
     # ------------------------------------------------------------------ #
 
-    def jump_to(self, session: dict):
-        self.jump_to_target(session.get("tmux_pane"))
+    def jump_to(self, pane: str | None, on_done=None):
+        """
+        Any tmux target: a pane, or a whole session ("name:"). on_done(ok) runs
+        on the GTK thread; not ok if the terminal couldn't be raised.
+        """
+        def work():
+            ok = False
+            try:
+                ok = self._jump(pane)
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"[AgentSessions] jump failed: {e}")
+            if on_done:
+                GLib.idle_add(on_done, ok)
 
-    def jump_to_target(self, pane: str | None):
-        """Any tmux target: a pane, or a whole session ("name:")."""
-        threading.Thread(target=self._jump, args=(pane,), daemon=True).start()
+        threading.Thread(target=work, daemon=True).start()
 
-    def _jump(self, pane: str | None):
+    def _jump(self, pane: str | None) -> bool:
         if pane:
             # switch-client handles panes in another tmux session; the other two
             # make the pane current within its window/session.
@@ -407,9 +464,12 @@ class SessionStore:
             if result.returncode != 0:
                 log.warning(f"[AgentSessions] tmux jump to {pane} failed: {result.stderr.strip()}")
         try:
-            self._activate_terminal()
+            if self._activate_terminal():
+                return True
+            log.warning("[AgentSessions] could not raise terminal: no terminal window is open")
         except Exception as e:  # noqa: BLE001
             log.warning(f"[AgentSessions] could not raise terminal (is Window Calls enabled?): {e}")
+        return False
 
     # ------------------------------------------------------------------ #
     # Approving a permission prompt
@@ -492,10 +552,11 @@ class SessionStore:
         windows = json.loads(self._window_call("List").unpack()[0])
         return [w for w in windows if w.get("wm_class") == TERMINAL_WM_CLASS]
 
-    def _activate_terminal(self):
+    def _activate_terminal(self) -> bool:
         terminals = self._terminal_windows()
         if not terminals:
-            return
+            return False
         # Prefer a terminal already in focus or on the current workspace.
         terminals.sort(key=lambda w: (not w.get("focus"), not w.get("in_current_workspace")))
         self._window_call("Activate", GLib.Variant("(u)", (terminals[0]["id"],)))
+        return True

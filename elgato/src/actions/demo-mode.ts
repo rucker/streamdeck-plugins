@@ -29,7 +29,7 @@ export class DemoMode extends AgentAction {
 
 	protected async onPress(action: Action<JsonObject>): Promise<void> {
 		if (this.store.demoRunning()) {
-			await this.store.jumpToTarget(`${DEMO_SESSION}:`);
+			await this.jump(action, `${DEMO_SESSION}:`);
 			return;
 		}
 		if (this.store.demoStarting) return;
