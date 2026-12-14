@@ -138,6 +138,19 @@ def finishes_request(record: dict, payload: dict) -> bool:
     return detail in str(tool_input)
 
 
+def repeats_request(record: dict, payload: dict, agent: str) -> bool:
+    """
+    A reminder about the tool request already recorded: Claude's permission_prompt
+    follows its PermissionRequest by about 6s. For other agents, it's the request itself.
+    """
+    if payload.get("hook_event_name") != "Notification":
+        return False
+    if record.get("state") != PERMISSION or record.get("request_kind") != "tool":
+        return False
+    kind = payload.get("notification_type")
+    return kind == "idle_prompt" or (agent == CLAUDE and kind == "permission_prompt")
+
+
 def project_name(cwd: str) -> str:
     if not cwd:
         return "?"
@@ -214,6 +227,8 @@ def main() -> None:
         and payload.get("hook_event_name") in ("PostToolUse", "PostToolUseFailure")
         and not finishes_request(record, payload)
     ):
+        return
+    if repeats_request(record, payload, agent):
         return
 
     pane = os.environ.get("TMUX_PANE")
