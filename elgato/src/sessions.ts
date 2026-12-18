@@ -416,9 +416,11 @@ export class SessionStore {
 
 	private async trackTmux(): Promise<void> {
 		await this.readTmuxPanes();
-		await this.checkDialogs();
-		await this.checkInterrupted();
-		await this.checkChoices();
+		const sessions = this.sessionsCache;
+		const screens = await this.captureScreens(sessions);
+		this.checkDialogs(sessions, screens);
+		this.checkInterrupted(sessions, screens);
+		this.checkChoices(sessions, screens);
 		try {
 			this.focusedPane = await this.readFocusedPane();
 		} catch {
@@ -457,42 +459,52 @@ export class SessionStore {
 		this.tmuxSessions = sessions;
 	}
 
-	private async checkDialogs(): Promise<void> {
+	/** What's on screen in each busy session's pane, once per tick for all the checks below; null if unreadable. */
+	private async captureScreens(sessions: Session[]): Promise<Map<string, string | null>> {
+		const screens = new Map<string, string | null>();
+		for (const { state, tmux_pane: pane } of sessions) {
+			if ((state !== WORKING && state !== PERMISSION) || !pane || screens.has(pane)) continue;
+			const result = await run("tmux", ["capture-pane", "-p", "-t", pane]);
+			screens.set(pane, result.ok ? result.stdout : null);
+		}
+		return screens;
+	}
+
+	private checkDialogs(sessions: Session[], screens: Map<string, string | null>): void {
 		const checks = new Map<string, DialogCheck>();
-		for (const session of this.sessionsCache) {
+		for (const session of sessions) {
 			if (session.state !== PERMISSION || !session.tmux_pane || !APPROVE_DIALOGS[session.agent ?? CLAUDE]) continue;
 			const key = requestKey(session);
 			const check = this.dialogChecks.get(key) ?? { seen: false, misses: 0 };
-			const screen = await run("tmux", ["capture-pane", "-p", "-t", session.tmux_pane]);
-			if (screen.ok && approveKey(session.agent, screen.stdout)) {
+			const screen = screens.get(session.tmux_pane) ?? null;
+			if (screen !== null && approveKey(session.agent, screen)) {
 				check.seen = true;
 				check.misses = 0;
-			} else if (screen.ok && check.seen) {
+			} else if (screen !== null && check.seen) {
 				// Only a dialog seen on screen can disappear: one the pattern never
 				// matches must not hide a pending request.
 				check.misses++;
 			}
-			if (screen.ok && session.agent === "grok") {
-				check.request = grokRequest(screen.stdout) ?? check.request;
+			if (screen !== null && session.agent === "grok") {
+				check.request = grokRequest(screen) ?? check.request;
 			}
 			checks.set(key, check);
 		}
 		this.dialogChecks = checks;
 	}
 
-	private async checkInterrupted(): Promise<void> {
+	private checkInterrupted(sessions: Session[], screens: Map<string, string | null>): void {
 		const checks = new Map<string, IdleCheck>();
-		for (const session of this.sessionsCache) {
+		for (const session of sessions) {
 			if (session.state !== WORKING && session.state !== PERMISSION) continue;
 			if (!session.tmux_pane || (session.agent ?? CLAUDE) !== CLAUDE) continue;
 			const key = requestKey(session);
 			const last = this.idleChecks.get(key);
-			const result = await run("tmux", ["capture-pane", "-p", "-t", session.tmux_pane]);
-			if (!result.ok) {
+			const screen = screens.get(session.tmux_pane) ?? null;
+			if (screen === null) {
 				if (last) checks.set(key, last);
 				continue;
 			}
-			const screen = result.stdout;
 			const idle = showsIdlePrompt(screen);
 			const unchanged = idle && screen === last?.screen ? last.unchanged + 1 : 0;
 			// Once interrupted, typing a new prompt changes the screen but not that.
@@ -502,12 +514,12 @@ export class SessionStore {
 		this.idleChecks = checks;
 	}
 
-	private async checkChoices(): Promise<void> {
+	private checkChoices(sessions: Session[], screens: Map<string, string | null>): void {
 		const choices = new Map<string, string>();
-		for (const session of this.sessionsCache) {
+		for (const session of sessions) {
 			if (session.state !== WORKING || !session.tmux_pane || session.agent !== "copilot") continue;
-			const result = await run("tmux", ["capture-pane", "-p", "-t", session.tmux_pane]);
-			const choice = result.ok ? copilotChoice(result.stdout) : null;
+			const screen = screens.get(session.tmux_pane);
+			const choice = screen ? copilotChoice(screen) : null;
 			if (choice) choices.set(requestKey(session), choice);
 		}
 		this.choices = choices;

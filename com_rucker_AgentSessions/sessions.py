@@ -367,18 +367,14 @@ class SessionStore:
                 self.pane_order, self.agent_panes, self.tmux_sessions = self._read_tmux_panes()
             except Exception:  # noqa: BLE001 - keep the last known layout
                 pass
-            try:
-                self._check_dialogs()
-            except Exception:  # noqa: BLE001 - keep the last results
-                pass
-            try:
-                self._check_interrupted()
-            except Exception:  # noqa: BLE001 - keep the last results
-                pass
-            try:
-                self._check_choices()
-            except Exception:  # noqa: BLE001 - keep the last results
-                pass
+            with self._lock:
+                sessions = self._sessions
+            screens = self._capture_screens(sessions)
+            for check in (self._check_dialogs, self._check_interrupted, self._check_choices):
+                try:
+                    check(sessions, screens)
+                except Exception:  # noqa: BLE001 - keep the last results
+                    pass
             try:
                 self.focused_pane = self._read_focused_pane()
             except Exception:  # noqa: BLE001 - treat as "not looking at anything"
@@ -407,42 +403,54 @@ class SessionStore:
                 agent_panes[pane_id] = (agent, path)
         return order, agent_panes, sessions
 
-    def _check_dialogs(self):
-        with self._lock:
-            pending = [s for s in self._sessions if s.get("state") == PERMISSION and s.get("tmux_pane")]
+    @staticmethod
+    def _capture_screens(sessions: list[dict]) -> dict[str, str | None]:
+        """What's on screen in each busy session's pane, once per tick for all the checks below; None if unreadable."""
+        screens = {}
+        for session in sessions:
+            pane = session.get("tmux_pane")
+            if session.get("state") not in (WORKING, PERMISSION) or not pane or pane in screens:
+                continue
+            try:
+                result = run_host(["tmux", "capture-pane", "-p", "-t", pane])
+                screens[pane] = result.stdout if result.returncode == 0 else None
+            except Exception:  # noqa: BLE001 - unreadable this tick
+                screens[pane] = None
+        return screens
+
+    def _check_dialogs(self, sessions: list[dict], screens: dict[str, str | None]):
+        pending = [s for s in sessions if s.get("state") == PERMISSION and s.get("tmux_pane")]
         checks = {}
         for session in pending:
             if session.get("agent", CLAUDE) not in APPROVE_DIALOGS:
                 continue
             key = request_key(session)
             check = list(self._dialog_checks.get(key, [False, 0, None]))
-            screen = run_host(["tmux", "capture-pane", "-p", "-t", session["tmux_pane"]])
-            if screen.returncode == 0 and approve_key(session.get("agent"), screen.stdout):
+            screen = screens.get(session["tmux_pane"])
+            if screen is not None and approve_key(session.get("agent"), screen):
                 check[:2] = [True, 0]
-            elif screen.returncode == 0 and check[0]:
+            elif screen is not None and check[0]:
                 # Only a dialog seen on screen can disappear: one the pattern never
                 # matches must not hide a pending request.
                 check[1] += 1
-            if screen.returncode == 0 and session.get("agent") == "grok":
-                check[2] = grok_request(screen.stdout) or check[2]
+            if screen is not None and session.get("agent") == "grok":
+                check[2] = grok_request(screen) or check[2]
             checks[key] = check
         self._dialog_checks = checks
 
-    def _check_interrupted(self):
-        with self._lock:
-            busy = [s for s in self._sessions if s.get("state") in (WORKING, PERMISSION) and s.get("tmux_pane")]
+    def _check_interrupted(self, sessions: list[dict], screens: dict[str, str | None]):
+        busy = [s for s in sessions if s.get("state") in (WORKING, PERMISSION) and s.get("tmux_pane")]
         checks = {}
         for session in busy:
             if session.get("agent", CLAUDE) != CLAUDE:
                 continue
             key = request_key(session)
             last = self._idle_checks.get(key)
-            result = run_host(["tmux", "capture-pane", "-p", "-t", session["tmux_pane"]])
-            if result.returncode != 0:
+            screen = screens.get(session["tmux_pane"])
+            if screen is None:
                 if last:
                     checks[key] = last
                 continue
-            screen = result.stdout
             idle = shows_idle_prompt(screen)
             unchanged = last[1] + 1 if idle and last and screen == last[0] else 0
             # Once interrupted, typing a new prompt changes the screen but not that.
@@ -450,14 +458,12 @@ class SessionStore:
             checks[key] = (screen, unchanged, interrupted)
         self._idle_checks = checks
 
-    def _check_choices(self):
-        with self._lock:
-            busy = [s for s in self._sessions if s.get("state") == WORKING and s.get("tmux_pane")
-                    and s.get("agent") == "copilot"]
+    def _check_choices(self, sessions: list[dict], screens: dict[str, str | None]):
+        busy = [s for s in sessions if s.get("state") == WORKING and s.get("tmux_pane") and s.get("agent") == "copilot"]
         choices = {}
         for session in busy:
-            result = run_host(["tmux", "capture-pane", "-p", "-t", session["tmux_pane"]])
-            choice = copilot_choice(result.stdout) if result.returncode == 0 else None
+            screen = screens.get(session["tmux_pane"])
+            choice = copilot_choice(screen) if screen else None
             if choice:
                 choices[request_key(session)] = choice
         self._choices = choices
