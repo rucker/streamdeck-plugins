@@ -109,6 +109,18 @@ function showsIdlePrompt(screen: string): boolean {
 	return footer !== undefined && !footer.includes("esc to interrupt");
 }
 
+/**
+ * The heading of the dialog Copilot is showing, if it's one that waits for a
+ * choice: a box at the bottom of the screen, with "↑/↓ to navigate · enter to select" in
+ * it. Its plan review ("Plan Ready for Review") fires no hook at all.
+ */
+function copilotChoice(screen: string): string | null {
+	const boxes = screen.split(/^╭─+╮$/m);
+	const box = boxes.length > 1 ? boxes[boxes.length - 1] : "";
+	if (!/\n╰─+╯\s*$/.test(box) || !box.includes("↑/↓ to navigate · enter to select")) return null;
+	return /^│ (.+?)\s*│$/m.exec(box)?.[1] ?? null;
+}
+
 // The Stream Deck app starts plugins with a minimal PATH, which misses Homebrew,
 // and no locale, under which tmux prints the tabs in our -F formats as "_".
 const ENV = {
@@ -243,6 +255,8 @@ export class SessionStore {
 	private dialogChecks = new Map<string, DialogCheck>();
 	/** requestKey -> whether Claude's turn was interrupted, judging by its screen. */
 	private idleChecks = new Map<string, IdleCheck>();
+	/** requestKey -> the heading of the Copilot dialog waiting on you. */
+	private choices = new Map<string, string>();
 	demoStarting = false;
 	demoStopping = false;
 
@@ -316,6 +330,8 @@ export class SessionStore {
 	 * Nor does Claude fire one when you interrupt it or deny a permission with
 	 * Esc, so that's read from the screen too. Its transcript says so at once, and
 	 * also when you answer a dialog with feedback.
+	 *
+	 * Copilot fires none when it asks you to review a plan.
 	 */
 	private withScreen(session: Session): Session {
 		const found = transcriptState(session);
@@ -327,6 +343,8 @@ export class SessionStore {
 			const { request: _request, request_kind: _kind, ...rest } = session;
 			return { ...rest, state: DONE };
 		}
+		const choice = session.state === WORKING ? this.choices.get(requestKey(session)) : undefined;
+		if (choice) return { ...session, state: PERMISSION, request: choice, request_kind: "other" };
 		const check = session.state === PERMISSION ? this.dialogChecks.get(requestKey(session)) : undefined;
 		if (!check) return session;
 		if (check.misses < ANSWERED_AFTER_MISSES) {
@@ -400,6 +418,7 @@ export class SessionStore {
 		await this.readTmuxPanes();
 		await this.checkDialogs();
 		await this.checkInterrupted();
+		await this.checkChoices();
 		try {
 			this.focusedPane = await this.readFocusedPane();
 		} catch {
@@ -481,6 +500,17 @@ export class SessionStore {
 			checks.set(key, { screen, unchanged, interrupted });
 		}
 		this.idleChecks = checks;
+	}
+
+	private async checkChoices(): Promise<void> {
+		const choices = new Map<string, string>();
+		for (const session of this.sessionsCache) {
+			if (session.state !== WORKING || !session.tmux_pane || session.agent !== "copilot") continue;
+			const result = await run("tmux", ["capture-pane", "-p", "-t", session.tmux_pane]);
+			const choice = result.ok ? copilotChoice(result.stdout) : null;
+			if (choice) choices.set(requestKey(session), choice);
+		}
+		this.choices = choices;
 	}
 
 	private async readFocusedPane(): Promise<string | null> {

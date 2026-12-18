@@ -116,6 +116,20 @@ def shows_idle_prompt(screen: str) -> bool:
     return bool(box) and "esc to interrupt" not in box.group(1)
 
 
+def copilot_choice(screen: str) -> str | None:
+    """
+    The heading of the dialog Copilot is showing, if it's one that waits for a
+    choice: a box at the bottom of the screen, with "↑/↓ to navigate · enter to select" in
+    it. Its plan review ("Plan Ready for Review") fires no hook at all.
+    """
+    boxes = re.split(r"^╭─+╮$", screen, flags=re.MULTILINE)
+    box = boxes[-1] if len(boxes) > 1 else ""
+    if not re.search(r"^╰─+╯\s*\Z", box, re.MULTILINE) or "↑/↓ to navigate · enter to select" not in box:
+        return None
+    heading = re.search(r"^│ (.+?)\s*│$", box, re.MULTILINE)
+    return heading.group(1) if heading else None
+
+
 def transcript_state(session: dict) -> tuple[str, float] | None:
     """
     What Claude Code's transcript says happened since its last hook, as
@@ -218,6 +232,8 @@ class SessionStore:
         self._dialog_checks: dict[tuple, list] = {}
         # request_key -> (Claude's screen, checks it's been idle and unchanged, whether its turn was interrupted)
         self._idle_checks: dict[tuple, tuple[str, int, bool]] = {}
+        # request_key -> the heading of the Copilot dialog waiting on you
+        self._choices: dict[tuple, str] = {}
         self.demo_starting = False
         self.demo_stopping = False
         self._stop = threading.Event()
@@ -271,6 +287,8 @@ class SessionStore:
         Nor does Claude fire one when you interrupt it or deny a permission with
         Esc, so that's read from the screen too. Its transcript says so at once, and
         also when you answer a dialog with feedback.
+
+        Copilot fires none when it asks you to review a plan.
         """
         if found := transcript_state(session):
             rest = {k: v for k, v in session.items() if k not in ("request", "request_kind")}
@@ -280,6 +298,9 @@ class SessionStore:
             interrupted = {k: v for k, v in session.items() if k not in ("request", "request_kind")}
             interrupted["state"] = DONE
             return interrupted
+        choice = self._choices.get(request_key(session)) if session.get("state") == WORKING else None
+        if choice:
+            return {**session, "state": PERMISSION, "request": choice, "request_kind": "other"}
         check = self._dialog_checks.get(request_key(session)) if session.get("state") == PERMISSION else None
         if not check:
             return session
@@ -355,6 +376,10 @@ class SessionStore:
             except Exception:  # noqa: BLE001 - keep the last results
                 pass
             try:
+                self._check_choices()
+            except Exception:  # noqa: BLE001 - keep the last results
+                pass
+            try:
                 self.focused_pane = self._read_focused_pane()
             except Exception:  # noqa: BLE001 - treat as "not looking at anything"
                 self.focused_pane = None
@@ -424,6 +449,18 @@ class SessionStore:
             interrupted = idle and (bool(last and last[2]) or unchanged >= INTERRUPTED_AFTER_CHECKS)
             checks[key] = (screen, unchanged, interrupted)
         self._idle_checks = checks
+
+    def _check_choices(self):
+        with self._lock:
+            busy = [s for s in self._sessions if s.get("state") == WORKING and s.get("tmux_pane")
+                    and s.get("agent") == "copilot"]
+        choices = {}
+        for session in busy:
+            result = run_host(["tmux", "capture-pane", "-p", "-t", session["tmux_pane"]])
+            choice = copilot_choice(result.stdout) if result.returncode == 0 else None
+            if choice:
+                choices[request_key(session)] = choice
+        self._choices = choices
 
     def _read_focused_pane(self) -> str | None:
         # Focus only matters for a session waiting on you, and asking GNOME Shell
